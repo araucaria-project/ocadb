@@ -55,6 +55,8 @@ export class DownloadRequestsComponent implements OnInit {
 
   approvableFiles = computed(() => (this.detail()?.files ?? []).filter(f => f.approvable));
   checkedCount = computed(() => this.approvableFiles().filter(f => this.checked().has(f.filename)).length);
+  checkedNotAtHub = computed(() => this.approvableFiles()
+    .filter(f => f.cloud_status === 'not_stored' && this.checked().has(f.filename)).length);
   uncheckedCount = computed(() => this.approvableFiles().length - this.checkedCount());
   checkedBytes = computed(() => this.approvableFiles()
     .filter(f => this.checked().has(f.filename))
@@ -251,8 +253,13 @@ export class DownloadRequestsComponent implements OnInit {
     }
   }
 
-  fileStatus(f: DownloadRequestFile): { label: string; cls: string } {
+  fileStatus(f: DownloadRequestFile, requestState?: string): { label: string; cls: string } {
     if (f.declined) return { label: 'declined', cls: 'text-slate-500 line-through' };
+    if (requestState === 'approved' || requestState === 'complete') {
+      // Approval covers files not at CAMK yet; the background check queues them on arrival.
+      if (f.cloud_status === 'not_stored') return { label: 'approved, uploads when at CAMK', cls: 'text-slate-400' };
+      if (f.cloud_status === 'on_demand' || f.cloud_status === 'requested') return { label: 'approved, queuing', cls: 'text-sky-400' };
+    }
     const map: Partial<Record<StorageStatusType, { label: string; cls: string }>> = {
       stored: { label: 'in the cloud', cls: 'text-emerald-400' },
       queued: { label: 'approved, queued', cls: 'text-sky-400' },
@@ -260,7 +267,7 @@ export class DownloadRequestsComponent implements OnInit {
       storing: { label: 'uploading', cls: 'text-sky-400' },
       requested: { label: 'awaiting approval', cls: 'text-amber-400' },
       on_demand: { label: 'awaiting approval', cls: 'text-amber-400' },
-      not_stored: { label: 'not at CAMK yet', cls: 'text-slate-500' },
+      not_stored: { label: 'not at CAMK yet', cls: 'text-slate-400' },
       deleted: { label: 'deleted', cls: 'text-red-400' },
       corrupted: { label: 'corrupted', cls: 'text-red-400' },
     };

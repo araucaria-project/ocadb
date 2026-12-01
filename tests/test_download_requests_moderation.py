@@ -70,7 +70,7 @@ async def test_detail_lists_files_with_approvable_flags(client, auth_headers, mo
     assert files["mod_detail_0.fits"]["approvable"] is True
     assert files["mod_detail_0.fits"]["cloud_status"] == "requested"
     assert files["mod_detail_1.fits"]["approvable"] is False  # already in the cloud
-    assert files["mod_detail_2.fits"]["approvable"] is False  # observatory only
+    assert files["mod_detail_2.fits"]["approvable"] is True  # observatory only: approve in advance
     assert [e["type"] for e in detail["events"]] == ["created"]
 
 

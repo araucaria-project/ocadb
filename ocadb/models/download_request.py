@@ -21,7 +21,7 @@ class DownloadRequestState(str, Enum):
 
 
 class DownloadRequestEvent(BaseModel):
-    type: str  # created, approved, completed, declined, cancelled
+    type: str  # created, approved, completed, declined, cancelled, reopened
     at: datetime
     by: Optional[str] = None  # username, or "auto" / "auto (via R-…)" for derived transitions
 

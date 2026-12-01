@@ -3,7 +3,9 @@
 A request groups the files a user asked for so a moderator can approve their upload
 to the cloud, and so the owner can be mailed once all of them are stored there.
 Approval is derived from file statuses: a request needs a moderator only while one of
-its files still waits for an upload decision (on_demand / requested).
+its files still waits for an upload decision (on_demand / requested, or not_stored: not at
+CAMK yet, approved in advance). Approving a request approves all its non-declined files,
+including those not at CAMK yet; the sweeper queues them when they arrive.
 """
 import asyncio
 import logging
@@ -29,6 +31,11 @@ AWAITING_APPROVAL_CLOUD_STATUSES = frozenset({
     StorageStatusType.ON_DEMAND.value,
     StorageStatusType.REQUESTED.value,
 })
+
+# Statuses a moderator decides about. not_stored (only at the observatory) is approved in
+# advance: its request stays pending until a moderator approves or declines it, and an
+# approved request's not_stored files are queued once they reach CAMK (on_demand).
+DECISION_CLOUD_STATUSES = AWAITING_APPROVAL_CLOUD_STATUSES | {StorageStatusType.NOT_STORED.value}
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _REQUEST_ID_LENGTH = 5
@@ -82,7 +89,7 @@ async def create_download_request(
         return None
 
     now = datetime.now(timezone.utc)
-    needs_moderator = any(statuses.get(f) in AWAITING_APPROVAL_CLOUD_STATUSES for f in filenames)
+    needs_moderator = any(statuses.get(f) in DECISION_CLOUD_STATUSES for f in filenames)
     events = [DownloadRequestEvent(type="created", at=now, by=created_by)]
     fields = dict(
         owner=owner,
@@ -96,8 +103,8 @@ async def create_download_request(
     if needs_moderator:
         fields["state"] = DownloadRequestState.PENDING
     else:
-        # Every file is already approved (queued or further) or can't be approved yet
-        # (e.g. observatory-only): nothing for a moderator to decide.
+        # Every file is already approved (queued or further), or in trouble (deleted /
+        # corrupted): nothing for a moderator to decide.
         fields.update(state=DownloadRequestState.APPROVED, approved_by="auto", approved_at=now)
         events.append(DownloadRequestEvent(type="approved", at=now, by="auto"))
     fields["events"] = events
@@ -209,12 +216,12 @@ async def summarize(requests: List[DownloadRequest]) -> List[dict]:
     users = await _users_by_name({r.owner for r in requests} | {r.created_by for r in requests})
     obs_names = await observation_names({o for r in requests for o in r.obs_ids})
 
-    # Overlap: other open requests sharing a file still awaiting approval
+    # Overlap: other open requests sharing a file still awaiting a decision
     open_requests = await DownloadRequest.find({"state": {"$in": [s.value for s in OPEN_STATES]}}).to_list()
     rows = []
     for r in requests:
         awaiting = {f for f in r.filenames
-                    if (details.get(f) or {}).get("cloud_status") in AWAITING_APPROVAL_CLOUD_STATUSES}
+                    if (details.get(f) or {}).get("cloud_status") in DECISION_CLOUD_STATUSES}
         overlaps = sorted(o.request_id for o in open_requests
                           if o.request_id != r.request_id and awaiting & set(o.filenames))
         rows.append(_row(r, details, users, obs_names, overlaps))
@@ -268,7 +275,7 @@ async def request_detail(request: DownloadRequest) -> dict:
             "cloud_status": status,
             "declined": name in declined,
             "approvable": (request.state == DownloadRequestState.PENDING
-                           and name not in declined and status in AWAITING_APPROVAL_CLOUD_STATUSES),
+                           and name not in declined and status in DECISION_CLOUD_STATUSES),
             "held_by": sorted(o.request_id for o in others if name in o.filenames),
         })
     row["files"] = files
@@ -277,11 +284,12 @@ async def request_detail(request: DownloadRequest) -> dict:
 
 
 async def approve_request(request: DownloadRequest, approve: Optional[List[str]], moderator: str) -> DownloadRequest:
-    """Approve a pending request. `approve` lists the files to queue for upload; None
-    means every file awaiting approval. Awaiting files left out are declined: they go back
-    to on_demand unless another pending request holds them (its moderator decides), and
-    are excluded from this request's readiness. All awaiting files left out = the whole
-    request is declined.
+    """Approve a pending request. `approve` lists the files to approve; None means every
+    file awaiting a decision. Approved files at CAMK are queued for upload now; approved
+    files not at CAMK yet (not_stored) are queued by the sweeper when they arrive. Files
+    left out are declined: they go back to on_demand unless another pending request holds
+    them (its moderator decides), and are excluded from this request's readiness. All
+    files left out = the whole request is declined.
 
     Afterwards, other pending requests with nothing left to approve become approved
     ("when it's in the cloud, it's been pre-approved").
@@ -290,7 +298,7 @@ async def approve_request(request: DownloadRequest, approve: Optional[List[str]]
     statuses = await cloud_statuses(request.filenames)
     already_declined = set(request.declined_filenames)
     awaiting = {f for f in request.filenames
-                if f not in already_declined and statuses.get(f) in AWAITING_APPROVAL_CLOUD_STATUSES}
+                if f not in already_declined and statuses.get(f) in DECISION_CLOUD_STATUSES}
     to_approve = awaiting if approve is None else awaiting & set(approve)
     to_decline = awaiting - to_approve
     whole_decline = bool(awaiting) and not to_approve
@@ -312,19 +320,26 @@ async def approve_request(request: DownloadRequest, approve: Optional[List[str]]
         raise ApprovalConflict(request.request_id)
 
     if to_approve:
-        await FITSFile.get_motor_collection().update_many(
-            {"filename": {"$in": sorted(to_approve)},
-             "file_status.cloud.status": {"$in": sorted(AWAITING_APPROVAL_CLOUD_STATUSES)}},
-            {"$set": {"file_status.cloud.status": StorageStatusType.QUEUED.value,
-                      "file_status.cloud.check_needed": True,
-                      "approved_by": moderator, "approved_at": now.replace(tzinfo=None),
-                      "updated_at": now.replace(tzinfo=None)}},
-        )
+        await _queue_files(to_approve, moderator, now)
     if to_decline:
         await _release_declined(to_decline, exclude=request.request_id)
     if to_approve:
         await propagate_approval(to_approve, via=request.request_id)
     return await DownloadRequest.find_one(DownloadRequest.request_id == request.request_id)
+
+
+async def _queue_files(filenames: set[str], approved_by: str, now: datetime) -> int:
+    """Queue for upload those of `filenames` that are at CAMK and awaiting approval
+    (others, e.g. not_stored, are left as they are). Returns how many were queued."""
+    result = await FITSFile.get_motor_collection().update_many(
+        {"filename": {"$in": sorted(filenames)},
+         "file_status.cloud.status": {"$in": sorted(AWAITING_APPROVAL_CLOUD_STATUSES)}},
+        {"$set": {"file_status.cloud.status": StorageStatusType.QUEUED.value,
+                  "file_status.cloud.check_needed": True,
+                  "approved_by": approved_by, "approved_at": now.replace(tzinfo=None),
+                  "updated_at": now.replace(tzinfo=None)}},
+    )
+    return result.modified_count
 
 
 async def decline_request(request: DownloadRequest, moderator: str, reason: Optional[str] = None) -> DownloadRequest:
@@ -334,7 +349,7 @@ async def decline_request(request: DownloadRequest, moderator: str, reason: Opti
     statuses = await cloud_statuses(request.filenames)
     already_declined = set(request.declined_filenames)
     awaiting = {f for f in request.filenames
-                if f not in already_declined and statuses.get(f) in AWAITING_APPROVAL_CLOUD_STATUSES}
+                if f not in already_declined and statuses.get(f) in DECISION_CLOUD_STATUSES}
     result = await DownloadRequest.get_motor_collection().update_one(
         {"_id": request.id, "state": DownloadRequestState.PENDING.value},
         {"$set": {"state": DownloadRequestState.DECLINED.value, "declined_by": moderator,
@@ -386,7 +401,7 @@ async def propagate_approval(approved: set[str], via: str) -> List[str]:
     for r in candidates:
         statuses = await cloud_statuses(r.filenames)
         declined = set(r.declined_filenames)
-        if any(statuses.get(f) in AWAITING_APPROVAL_CLOUD_STATUSES for f in r.filenames if f not in declined):
+        if any(statuses.get(f) in DECISION_CLOUD_STATUSES for f in r.filenames if f not in declined):
             continue
         result = await DownloadRequest.get_motor_collection().update_one(
             {"_id": r.id, "state": DownloadRequestState.PENDING.value},
@@ -549,10 +564,59 @@ async def send_ready_mails(sender, frontend_url: str, max_attempts: int) -> List
         await collection.update_one({"_id": request.id}, {"$set": update})
 
 
+def _approved_by_moderator(approved_by: Optional[str]) -> bool:
+    return bool(approved_by) and not approved_by.startswith("auto")
+
+
+async def queue_arrived_files() -> dict:
+    """Act on files that reached CAMK after their request was approved.
+
+    - A moderator-approved request approved its files in advance: those now at CAMK and
+      awaiting approval (on_demand / requested) are queued for upload, credited to that
+      moderator, and other pending requests left with nothing to decide become approved.
+    - A request approved automatically never had a moderator look at it. If it holds
+      files needing a decision (only possible for requests created before not_stored
+      counted as one), it goes back to pending.
+    """
+    approved = await DownloadRequest.find({"state": DownloadRequestState.APPROVED.value}).to_list()
+    if not approved:
+        return {"queued": {}, "reopened": []}
+    statuses = await cloud_statuses(list({f for r in approved for f in r.filenames}))
+    now = datetime.now(timezone.utc)
+    queued: dict[str, List[str]] = {}
+    reopened: List[str] = []
+    for r in approved:
+        declined = set(r.declined_filenames)
+        wanted = [f for f in r.filenames if f not in declined]
+        if _approved_by_moderator(r.approved_by):
+            arrived = {f for f in wanted if statuses.get(f) in AWAITING_APPROVAL_CLOUD_STATUSES}
+            if not arrived:
+                continue
+            await _queue_files(arrived, r.approved_by, now)
+            for f in arrived:
+                statuses[f] = StorageStatusType.QUEUED.value
+            queued[r.request_id] = sorted(arrived)
+            await propagate_approval(arrived, via=r.request_id)
+        elif any(statuses.get(f) in DECISION_CLOUD_STATUSES for f in wanted):
+            result = await DownloadRequest.get_motor_collection().update_one(
+                {"_id": r.id, "state": DownloadRequestState.APPROVED.value},
+                {"$set": {"state": DownloadRequestState.PENDING.value, "approved_by": None, "approved_at": None},
+                 "$push": {"events": DownloadRequestEvent(type="reopened", at=now, by="auto").model_dump()}},
+            )
+            if result.modified_count:
+                reopened.append(r.request_id)
+    if queued:
+        log.info("Queued files that reached CAMK for approved requests: %s", queued)
+    if reopened:
+        log.info("Download requests back to pending (files need a decision): %s", ", ".join(reopened))
+    return {"queued": queued, "reopened": reopened}
+
+
 async def sweep_once(sender, frontend_url: str, max_attempts: int) -> dict:
+    arrivals = await queue_arrived_files()
     completed = await complete_ready_requests()
     sent = await send_ready_mails(sender, frontend_url, max_attempts)
-    return {"completed": completed, "mails_sent": sent}
+    return {**arrivals, "completed": completed, "mails_sent": sent}
 
 
 async def run_sweeper(interval_seconds: int, sender, frontend_url: str, max_attempts: int) -> None:

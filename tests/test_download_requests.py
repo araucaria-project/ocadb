@@ -83,13 +83,13 @@ async def test_request_files_already_approved_is_auto_approved(client, auth_head
     assert [e.type for e in request.events] == ["created", "approved"]
 
 
-async def test_request_files_observatory_only_does_not_need_moderator(client, auth_headers, regular_user):
-    """Observatory-only files can't be approved yet; they don't hold the request in pending."""
+async def test_request_files_observatory_only_needs_moderator(client, auth_headers, regular_user):
+    """Observatory-only files are approved in advance, so they hold the request in pending."""
     obs_id = await _obs_with_files(client, auth_headers, "dr_obs_only", ["not_stored"])
 
     body = await _request_files(client, auth_headers, obs_id)
 
-    assert body["request_state"] == "approved"
+    assert body["request_state"] == "pending"
 
 
 async def test_request_files_without_email_still_creates_request(client, auth_headers, regular_user):

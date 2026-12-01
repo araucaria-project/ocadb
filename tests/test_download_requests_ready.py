@@ -1,14 +1,15 @@
 """Completion of download requests, the "files ready" mail and the request downloader (step 3)."""
 import asyncio
 
-from api.services.download_request_service import complete_ready_requests, send_ready_mails, sweep_once
+from api.services.download_request_service import (complete_ready_requests, queue_arrived_files, send_ready_mails,
+                                                    sweep_once)
 from api.services.email.base import EmailMessage, EmailSender
 from ocadb.models import UserInDB
 from ocadb.models.download_request import DownloadRequest, DownloadRequestState
 from ocadb.models.download_script_event import DownloadScriptEvent
 from ocadb.models.file import FITSFile
 from tests.test_download_requests import _obs_with_files
-from tests.test_download_requests_moderation import BASE, _request, _state
+from tests.test_download_requests_moderation import BASE, _cloud, _request, _state
 
 FRONTEND = "https://ocadb.example"
 
@@ -65,12 +66,84 @@ async def test_declined_files_do_not_block_completion(client, auth_headers, mod_
     assert await complete_ready_requests() == [rid]
 
 
-async def test_observatory_only_file_keeps_request_waiting(client, auth_headers, regular_user):
+async def test_observatory_only_file_keeps_request_waiting(client, auth_headers, mod_headers, regular_user, moderator_user):
     obs = await _obs_with_files(client, auth_headers, "rdy_obs", ["stored", "not_stored"])
     rid = await _request(client, auth_headers, [obs])
+    assert (await _state(rid)).state == DownloadRequestState.PENDING
+    await _approve(client, mod_headers, rid)
 
     assert await complete_ready_requests() == []
     assert (await _state(rid)).state == DownloadRequestState.APPROVED
+    assert await _cloud("rdy_obs_1.fits") == "not_stored"
+
+
+# --- files reaching CAMK after approval ---
+
+async def _arrive(*filenames):
+    """What sroca does when the hub gets a file the observatory registered: not_stored -> on_demand."""
+    await FITSFile.get_motor_collection().update_many(
+        {"filename": {"$in": list(filenames)}, "file_status.cloud.status": "not_stored"},
+        {"$set": {"file_status.cloud.status": "on_demand"}})
+
+
+async def test_approved_files_are_queued_when_they_reach_camk(client, auth_headers, mod_headers, regular_user, moderator_user):
+    obs = await _obs_with_files(client, auth_headers, "arr_all", ["on_demand"] * 3 + ["not_stored"] * 3)
+    rid = await _request(client, auth_headers, [obs])
+    await _approve(client, mod_headers, rid)
+    late = [f"arr_all_{i}.fits" for i in (3, 4, 5)]
+    assert [await _cloud(f) for f in late] == ["not_stored"] * 3
+    assert (await queue_arrived_files())["queued"] == {}
+
+    await _store("arr_all_0.fits", "arr_all_1.fits", "arr_all_2.fits")
+    await _arrive(*late)
+    assert (await queue_arrived_files())["queued"] == {rid: late}
+
+    files = await FITSFile.find({"filename": {"$in": late}}).to_list()
+    assert {(f.file_status.cloud.status.value, f.approved_by) for f in files} == {("queued", "moduser")}
+    await _store(*late)
+    assert await complete_ready_requests() == [rid]
+
+
+async def test_declined_late_file_is_not_queued_on_arrival(client, auth_headers, mod_headers, regular_user, moderator_user):
+    obs = await _obs_with_files(client, auth_headers, "arr_decl", ["on_demand", "not_stored", "not_stored"])
+    rid = await _request(client, auth_headers, [obs])
+    await _approve(client, mod_headers, rid, ["arr_decl_0.fits", "arr_decl_1.fits"])
+    assert (await _state(rid)).declined_filenames == ["arr_decl_2.fits"]
+
+    await _arrive("arr_decl_1.fits", "arr_decl_2.fits")
+    assert (await queue_arrived_files())["queued"] == {rid: ["arr_decl_1.fits"]}
+    assert await _cloud("arr_decl_2.fits") == "on_demand"
+
+
+async def test_arrival_approves_other_pending_requests_through_propagation(client, auth_headers, mod_headers, regular_user, moderator_user):
+    obs = await _obs_with_files(client, auth_headers, "arr_prop", ["not_stored"])
+    rid_1 = await _request(client, auth_headers, [obs])
+    rid_2 = await _request(client, mod_headers, [obs])
+    await _approve(client, mod_headers, rid_1)
+    assert (await _state(rid_2)).state == DownloadRequestState.PENDING  # still undecided there
+
+    await _arrive("arr_prop_0.fits")
+    await queue_arrived_files()
+
+    r2 = await _state(rid_2)
+    assert r2.state == DownloadRequestState.APPROVED and r2.approved_by == f"auto (via {rid_1})"
+
+
+async def test_auto_approved_request_with_undecided_files_goes_back_to_pending(client, auth_headers, regular_user):
+    """Requests created before not_stored needed a decision were auto-approved; nobody
+    approved their late files, so they return to the moderator instead of uploading."""
+    obs = await _obs_with_files(client, auth_headers, "arr_auto", ["stored", "not_stored"])
+    rid = await _request(client, auth_headers, [obs])
+    await DownloadRequest.get_motor_collection().update_one(
+        {"request_id": rid}, {"$set": {"state": "approved", "approved_by": "auto"}})
+
+    await _arrive("arr_auto_1.fits")
+    assert (await queue_arrived_files()) == {"queued": {}, "reopened": [rid]}
+
+    r = await _state(rid)
+    assert r.state == DownloadRequestState.PENDING and r.approved_by is None
+    assert r.events[-1].type == "reopened"
+    assert await _cloud("arr_auto_1.fits") == "on_demand"
 
 
 async def test_pending_request_completes_through_other_approval(client, auth_headers, mod_headers, regular_user, moderator_user):
@@ -102,7 +175,7 @@ async def test_ready_mail_sent_once_with_link(client, auth_headers, mod_headers,
 
     result = await sweep_once(sender, FRONTEND, 5)
 
-    assert result == {"completed": [rid], "mails_sent": [rid]}
+    assert result == {"queued": {}, "reopened": [], "completed": [rid], "mails_sent": [rid]}
     [mail] = sender.outbox
     assert mail.to == "test@example.com"
     assert rid in mail.subject

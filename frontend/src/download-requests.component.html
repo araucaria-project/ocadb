@@ -196,7 +196,7 @@
                   <td class="px-3 py-1.5 text-slate-400 whitespace-nowrap">{{ fileType(f) }}</td>
                   <td class="px-3 py-1.5 text-slate-400 text-right whitespace-nowrap">{{ bytes(f.filesize) || '—' }}</td>
                   <td class="px-3 py-1.5 whitespace-nowrap">
-                    <span [class]="fileStatus(f).cls">{{ fileStatus(f).label }}</span>
+                    <span [class]="fileStatus(f, d.state).cls">{{ fileStatus(f, d.state).label }}</span>
                     @if (f.held_by.length && f.approvable) {
                       <div class="text-[10px] text-slate-500" [title]="f.held_by.join(', ')">also in {{ f.held_by.join(', ') }}</div>
                     }
@@ -212,6 +212,9 @@
           @if (d.state === 'pending' && approvableFiles().length) {
             <div class="text-[11px] text-slate-400">
               {{ checkedCount() }} of {{ approvableFiles().length }} awaiting file{{ approvableFiles().length === 1 ? '' : 's' }} ticked{{ checkedBytes() ? ' (' + bytes(checkedBytes()) + ')' : '' }}.
+              @if (checkedNotAtHub()) {
+                <span class="text-slate-400">{{ checkedNotAtHub() }} not at CAMK yet: uploaded when {{ checkedNotAtHub() === 1 ? 'it arrives' : 'they arrive' }}.</span>
+              }
               @if (uncheckedCount() && checkedCount()) {
                 <span class="text-amber-400">{{ uncheckedCount() }} unticked will be declined.</span>
               }
