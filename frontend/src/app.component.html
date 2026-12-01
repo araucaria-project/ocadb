@@ -1557,11 +1557,11 @@
                     }
                   </button>
                 }
-                @if (observationHasOnDemandFiles()) {
+                @if (observationHasFilesToRequest()) {
                   <button
                     (click)="openRequestFilesDialogForObservation(selectedObservation()!._id!)"
                     class="px-2.5 py-1 rounded border text-xs font-medium bg-cyan-900/30 text-cyan-300 border-cyan-600/50 hover:brightness-125 transition-all shrink-0"
-                    title="Request on-demand files for this observation to be uploaded">
+                    title="Request this observation's files to be uploaded to the cloud (files still at the observatory upload once they reach CAMK)">
                     Request files
                   </button>
                 }

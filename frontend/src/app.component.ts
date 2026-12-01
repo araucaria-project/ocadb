@@ -1874,14 +1874,16 @@ export class AppComponent implements OnInit {
   requestFilesSingleObsId = signal<string | null>(null);
   requestFilesTargetCount = computed(() => this.requestFilesSingleObsId() ? 1 : this.selectedObsIds().size);
 
-  /** Whether the currently-open observation has any on_demand file, directly linked or
-   * among its (already-loaded) source/calibration files — gates the modal's own
-   * "Request files" button, distinct from the bulk one in the results bottom bar. */
-  observationHasOnDemandFiles = computed(() => {
+  /** Whether the currently-open observation has any file not in the cloud yet, directly
+   * linked or among its (already-loaded) source/calibration files — gates the modal's own
+   * "Request files" button, distinct from the bulk one in the results bottom bar. Files
+   * still only at the observatory count too: a moderator approves them in advance and
+   * they are uploaded once they reach CAMK. */
+  observationHasFilesToRequest = computed(() => {
     const obs = this.selectedObservation();
     if (!obs) return false;
-    if (obs.files.some(f => f.file_status?.cloud?.status === 'on_demand')) return true;
-    return this.calibrationFiles().some(f => f.file_status?.cloud?.status === 'on_demand');
+    const notInCloud = (f: FitsFile) => f.file_status?.cloud?.status !== 'stored';
+    return obs.files.some(notInCloud) || this.calibrationFiles().some(notInCloud);
   });
 
   openRequestFilesDialog() {
@@ -1908,7 +1910,7 @@ export class AppComponent implements OnInit {
     const fileTypes = this.selectedFileTypes(this.requestFilesTypes(), includeCalib);
     const count = await this.ocadbService.requestFiles(ids, includeCalib, fileTypes);
     if (count !== null) {
-      this.ocadbService.lastRequestInfo.set(`Requested ${count} file(s) for upload.`);
+      this.ocadbService.lastRequestInfo.set('Files requested.');
       const openObsId = this.selectedObservation()?._id;
       if (openObsId && ids.includes(openObsId)) await this.refreshModalFileStatuses(openObsId);
     }
