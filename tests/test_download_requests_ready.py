@@ -107,7 +107,7 @@ async def test_ready_mail_sent_once_with_link(client, auth_headers, mod_headers,
     assert mail.to == "test@example.com"
     assert rid in mail.subject
     assert "Hello Test User," in mail.text
-    assert f"{FRONTEND}/?request={rid}&get=downloader" in mail.text
+    assert f"{FRONTEND}/?request={rid}&get=downloader\n(If the link doesn't open, copy it into your browser's address bar.)" in mail.text
     assert "1 observation (rdy_mail)" in mail.text
     assert "Files:    2" in mail.text
     assert "not approved" not in mail.text

@@ -485,6 +485,7 @@ async def ready_message(request: DownloadRequest, owner: UserInDB, frontend_url:
     lines += [
         "Get the downloader script for this request (you will be asked to log in if needed):",
         downloader_link(frontend_url, request.request_id),
+        "(If the link doesn't open, copy it into your browser's address bar.)",
         "",
         "Run it in the directory where you want the files. Files already in that directory",
         "are skipped, so you can also re-run it after an earlier download.",
