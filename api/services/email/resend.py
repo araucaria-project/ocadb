@@ -16,7 +16,7 @@ class ResendEmailSender(EmailSender):
         self.api_key = api_key
         self.sender = sender
 
-    async def send(self, message: EmailMessage) -> None:
+    async def send(self, message: EmailMessage) -> bool:
         payload = {"from": self.sender, "to": [message.to], "subject": message.subject, "text": message.text}
         if message.html:
             payload["html"] = message.html
@@ -25,6 +25,8 @@ class ResendEmailSender(EmailSender):
                 resp = await client.post(self.URL, json=payload, headers={"Authorization": f"Bearer {self.api_key}"})
         except httpx.HTTPError:
             log.exception("Sending email to %s failed", message.to)
-            return
+            return False
         if resp.is_error:
             log.error("Sending email to %s failed: Resend answered %s %s", message.to, resp.status_code, resp.text)
+            return False
+        return True

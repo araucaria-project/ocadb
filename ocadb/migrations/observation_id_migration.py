@@ -12,7 +12,7 @@ client-supplied value, which is always null (it's a server-assigned field no
 client ever populates). Every file that has ever been upserted twice ends up
 permanently stuck at observation_id: null, which silently breaks anything that
 queries FITSFile by observation_id — notably the moderator upload-approval
-flow (bulk-approve-uploads) and the has_requested_files search filter.
+flow (now the download requests approval) and the has_requested_files search filter.
 
 Single pass (safe, idempotent): builds a file_id -> observation_id map from the
 Observation side's `files` back-references (a Beanie Link[FITSFile], stored in

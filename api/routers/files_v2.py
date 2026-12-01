@@ -313,7 +313,7 @@ async def list_upload_queue(
         token: Annotated[str, Depends(AuthService.validate_token)]
 ):
     """Polled by `sroca` (or any uploader) to find files a moderator has approved
-    (QUEUED) — see POST /api/v2/observations/bulk-approve-uploads. Regular auth, not
+    (QUEUED) — see POST /api/v2/downloads/requests/{request_id}/approve. Regular auth, not
     moderator-gated: the poller authenticates as a plain service account."""
     return await FITSFile.find(
         {"file_status.cloud.status": StorageStatusType.QUEUED.value}

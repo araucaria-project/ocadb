@@ -1,9 +1,11 @@
 # api/main.py
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from api.routers import api_auth, sample_api, objects, observations, observations_v2, files, files_v2
+from api.routers import api_auth, sample_api, objects, observations, observations_v2, files, files_v2, downloads
 from ocadb import database
 from api.config import Settings
 
@@ -59,8 +61,21 @@ async def lifespan(app: FastAPI):
 
     await database.Connection().ensure_connection(mongo_url, database_name)
     await _seed_dev_database()
+
+    # Completes download requests and sends "files ready" mails (each API worker runs one;
+    # mail sends are claimed atomically, so workers don't double-send).
+    sweeper = None
+    if env_settings.DOWNLOAD_SWEEP_ENABLED:
+        from api.services.download_request_service import run_sweeper
+        from api.services.email import get_email_sender
+        sweeper = asyncio.create_task(run_sweeper(
+            env_settings.DOWNLOAD_SWEEP_INTERVAL_SECONDS, get_email_sender(),
+            env_settings.FRONTEND_URL, env_settings.DOWNLOAD_MAIL_MAX_ATTEMPTS))
     yield
-    # Shutdown (if needed)
+    if sweeper:
+        sweeper.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweeper
 
 
 app = FastAPI(lifespan=lifespan,
@@ -73,7 +88,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "X-Download-Request-Id", "X-Download-Request-State", "X-Download-Request-Notify-Email"],
 )
 
 # Include all routers with consistent /api/v1 prefix
@@ -84,6 +99,7 @@ app.include_router(api_auth.router, prefix='/api/v1')
 app.include_router(sample_api.router, prefix='/api/v1')
 app.include_router(files.router, prefix='/api/v1')
 app.include_router(files_v2.router, prefix='/api/v2')
+app.include_router(downloads.router, prefix='/api/v2')
 
 
 @app.get("/")

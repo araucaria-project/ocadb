@@ -12,8 +12,9 @@ class EmailMessage:
 
 class EmailSender(ABC):
     """Sends one email. Implementations must not raise for delivery problems
-    the caller cannot act on; they log them instead."""
+    the caller cannot act on; they log them instead and return False, so callers
+    that retry (the download-ready mail) know. None counts as sent."""
 
     @abstractmethod
-    async def send(self, message: EmailMessage) -> None:
+    async def send(self, message: EmailMessage) -> bool | None:
         ...

@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     RESEND_API_KEY: str = ""
     # where links in emails point to
     FRONTEND_URL: str = "http://localhost:8085"
+    # API base URL baked into generated downloader scripts (they run on users' machines)
+    PUBLIC_API_URL: str = "https://api.ocadb.space"
+
+    # download requests: background check that completes requests and sends "files ready" mails
+    DOWNLOAD_SWEEP_ENABLED: bool = True
+    DOWNLOAD_SWEEP_INTERVAL_SECONDS: int = 180
+    DOWNLOAD_MAIL_MAX_ATTEMPTS: int = 5
 
     # administration information
     app_name: str = "ocadb_api"

@@ -79,9 +79,6 @@ export interface Observation {
   created_at?: string | null;
   updated_at?: string | null;
   oca_jd?: number | null;
-  /** Only populated by /search when has_requested_files is set — usernames who
-   * requested a file (direct or calibration) belonging to this observation. */
-  requested_by?: string[] | null;
 }
 
 export interface FileLineageNode {
@@ -130,12 +127,73 @@ export interface SearchFilters {
   oca_jd_to?: string | null;
   file_types?: string[] | null;
   tags?: string[] | null;
-  has_requested_files?: boolean | null;
   cone_search?: {
     coordinates: string;
     arc_seconds: number;
     epoch?: string;
   } | null;
+}
+
+export type DownloadRequestTab = 'pending' | 'in_progress' | 'complete' | 'declined' | 'all';
+export type DownloadRequestState = 'pending' | 'approved' | 'complete' | 'declined' | 'cancelled';
+
+export interface DownloadRequestCounts {
+  pending: number;
+  in_progress: number;
+  complete: number;
+  declined: number;
+  all: number;
+}
+
+export interface DownloadRequestFileCounts {
+  total: number;
+  in_cloud: number;
+  in_flight: number;
+  awaiting: number;
+  not_at_hub: number;
+  problem: number;
+  declined: number;
+  missing: number;
+  awaiting_bytes: number;
+}
+
+export interface DownloadRequestRow {
+  request_id: string;
+  state: DownloadRequestState;
+  legacy: boolean;
+  owner: string;
+  owner_full_name: string | null;
+  owner_email: string | null;
+  created_by: string;
+  created_at: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  completed_at: string | null;
+  declined_by: string | null;
+  declined_at: string | null;
+  obs_ids: string[];
+  obs_names: string[];
+  include_calibration: boolean;
+  file_types: string[] | null;
+  counts: DownloadRequestFileCounts;
+  overlaps: string[];
+}
+
+export interface DownloadRequestFile {
+  filename: string;
+  obs_name: string | null;
+  file_class: string | null;
+  image_type: string | null;
+  filesize: number | null;
+  cloud_status: StorageStatusType | null;
+  declined: boolean;
+  approvable: boolean;
+  held_by: string[];
+}
+
+export interface DownloadRequestDetail extends DownloadRequestRow {
+  files: DownloadRequestFile[];
+  events: { type: string; at: string; by: string | null }[];
 }
 
 export interface PaginationState {
@@ -156,6 +214,8 @@ export class OcadbService {
   loading = signal(false);
   isInitialLoad = signal(true);
   error = signal<string | null>(null);
+  /** Non-error feedback shown next to the error box (e.g. "Request R-… created"). */
+  notice = signal<string | null>(null);
 
   token = signal<string | null>(null);
   refreshToken = signal<string | null>(null);
@@ -195,6 +255,26 @@ export class OcadbService {
 
   clearError() {
     this.error.set(null);
+  }
+
+  clearNotice() {
+    this.notice.set(null);
+  }
+
+  /** Tells the user what happens after Request files / Get downloader: which request was
+   * made and where the "files ready" mail goes, or that everything is already in the cloud. */
+  private announceDownloadRequest(requestId: string | null, state: string | null, notifyEmail: string | null) {
+    if (!requestId) {
+      this.notice.set('All selected files are already in the cloud and ready to download.');
+      return;
+    }
+    const progress = state === 'pending'
+      ? 'A moderator will approve the upload to the cloud.'
+      : 'The files are on their way to the cloud.';
+    const mail = notifyEmail
+      ? `We'll email ${notifyEmail} when all files are ready to download.`
+      : 'Ask a moderator to add your email address to be notified when the files are ready.';
+    this.notice.set(`Request ${requestId} created. ${progress} ${mail}`);
   }
 
   /** Password login with an Araucaria ID or email. */
@@ -440,7 +520,6 @@ export class OcadbService {
       if (filters.oca_jd_from) body.oca_jd_from = Number(filters.oca_jd_from);
       if (filters.oca_jd_to) body.oca_jd_to = Number(filters.oca_jd_to);
       if (filters.tags && filters.tags.length > 0) body.tags = filters.tags;
-      if (filters.has_requested_files) body.has_requested_files = true;
       if (filters.cone_search) body.cone_search = filters.cone_search;
       if (sortExpr) body.sort_expr = sortExpr;
 
@@ -586,22 +665,136 @@ export class OcadbService {
     }
   }
 
-  async bulkApproveUploads(obsIds: string[]): Promise<number | null> {
+  // ── Download requests (moderator view) ──────────────────────────────────────
+
+  /** Pending download requests, for the moderator's top-bar badge. */
+  pendingDownloadRequests = signal(0);
+
+  async refreshDownloadRequestCounts(): Promise<DownloadRequestCounts | null> {
+    if (!this.isModerator()) return null;
     try {
-      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/observations/bulk-approve-uploads`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ obs_ids: obsIds }),
-      });
+      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/downloads/requests/counts`);
       if (!response.ok) return null;
-      const data = await response.json();
-      return data.approved_count ?? 0;
+      const counts: DownloadRequestCounts = await response.json();
+      this.pendingDownloadRequests.set(counts.pending ?? 0);
+      return counts;
     } catch {
       return null;
     }
   }
 
+  async listDownloadRequests(tab: DownloadRequestTab): Promise<DownloadRequestRow[] | null> {
+    try {
+      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/downloads/requests?tab=${tab}`);
+      if (!response.ok) {
+        this.error.set(await this.extractErrorMessage(response, `Loading download requests failed (${response.status})`));
+        return null;
+      }
+      return (await response.json()).requests;
+    } catch (e: any) {
+      this.handleFetchError(e, 'Download requests');
+      return null;
+    }
+  }
+
+  async getDownloadRequest(requestId: string): Promise<DownloadRequestDetail | null> {
+    try {
+      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/downloads/requests/${encodeURIComponent(requestId)}`);
+      if (!response.ok) {
+        this.error.set(await this.extractErrorMessage(response, `Loading ${requestId} failed (${response.status})`));
+        return null;
+      }
+      return await response.json();
+    } catch (e: any) {
+      this.handleFetchError(e, 'Download request');
+      return null;
+    }
+  }
+
+  /** filenames: files to queue for upload; undefined = every file awaiting approval. */
+  async approveDownloadRequest(requestId: string, filenames?: string[]): Promise<DownloadRequestDetail | null> {
+    try {
+      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/downloads/requests/${encodeURIComponent(requestId)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify(filenames ? { filenames } : {}),
+      });
+      if (!response.ok) {
+        this.error.set(await this.extractErrorMessage(response, `Approving ${requestId} failed (${response.status})`));
+        return null;
+      }
+      return await response.json();
+    } catch (e: any) {
+      this.handleFetchError(e, 'Approve request');
+      return null;
+    }
+  }
+
+  /** Downloads the downloader script of one request (the "files ready" mail links here). */
+  async downloadRequestScript(requestId: string): Promise<boolean> {
+    this.notice.set(null);
+    try {
+      const response = await this.authenticatedFetch(
+        `${this.v2BaseUrl}/downloads/requests/${encodeURIComponent(requestId)}/script`);
+      if (!response.ok) {
+        this.error.set(response.status === 404
+          ? `Download request ${requestId} was not found, or it belongs to another user.`
+          : await this.extractErrorMessage(response, `Downloader for ${requestId} failed (${response.status})`));
+        return false;
+      }
+      const state = response.headers.get('X-Download-Request-State');
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `download_${requestId}.sh`;
+      a.click();
+      URL.revokeObjectURL(url);
+      this.notice.set(state === 'complete'
+        ? `Downloader for request ${requestId} saved. Run it where you want the files.`
+        : `Downloader for request ${requestId} saved, but not all of its files are in the cloud yet; missing ones will fail until they are.`);
+      return true;
+    } catch (e: any) {
+      this.handleFetchError(e, 'Request downloader');
+      return false;
+    }
+  }
+
+  async bulkDeclineDownloadRequests(requestIds: string[], reason?: string): Promise<{ declined: string[]; skipped: string[] } | null> {
+    try {
+      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/downloads/requests/decline`, {
+        method: 'POST',
+        body: JSON.stringify({ request_ids: requestIds, ...(reason ? { reason } : {}) }),
+      });
+      if (!response.ok) {
+        this.error.set(await this.extractErrorMessage(response, `Declining requests failed (${response.status})`));
+        return null;
+      }
+      return await response.json();
+    } catch (e: any) {
+      this.handleFetchError(e, 'Decline requests');
+      return null;
+    }
+  }
+
+  async bulkApproveDownloadRequests(requestIds: string[]): Promise<{ approved: string[]; skipped: string[] } | null> {
+    try {
+      const response = await this.authenticatedFetch(`${this.v2BaseUrl}/downloads/requests/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ request_ids: requestIds }),
+      });
+      if (!response.ok) {
+        this.error.set(await this.extractErrorMessage(response, `Approving requests failed (${response.status})`));
+        return null;
+      }
+      return await response.json();
+    } catch (e: any) {
+      this.handleFetchError(e, 'Approve requests');
+      return null;
+    }
+  }
+
   async requestFiles(ids: string[], includeCalibration = false, fileTypes?: string[]): Promise<number | null> {
+    this.notice.set(null);
     try {
       const response = await this.authenticatedFetch(`${this.v2BaseUrl}/observations/request-files`, {
         method: 'POST',
@@ -617,6 +810,8 @@ export class OcadbService {
         return null;
       }
       const data = await response.json();
+      this.announceDownloadRequest(data.request_id ?? null, data.request_state ?? null, data.notify_email ?? null);
+      if (data.request_id) this.refreshDownloadRequestCounts();
       return data.requested_count ?? 0;
     } catch (e: any) {
       this.handleFetchError(e, 'Request files');
@@ -652,6 +847,7 @@ export class OcadbService {
   }
 
   async downloadScript(ids: string[], username?: string, includeCalibration = false, fileTypes?: string[]): Promise<void> {
+    this.notice.set(null);
     try {
       const response = await this.authenticatedFetch(`${this.v2BaseUrl}/observations/download-script`, {
         method: 'POST',
@@ -666,6 +862,14 @@ export class OcadbService {
         const msg = await this.extractErrorMessage(response, `Download script failed (${response.status})`);
         this.error.set(msg);
         return;
+      }
+      // Only a request id means some files still have to reach the cloud; without one
+      // everything is there already and the script can fetch it all right away.
+      const requestId = response.headers.get('X-Download-Request-Id');
+      if (requestId) {
+        this.announceDownloadRequest(requestId, response.headers.get('X-Download-Request-State'),
+          response.headers.get('X-Download-Request-Notify-Email'));
+        this.refreshDownloadRequestCounts();
       }
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);

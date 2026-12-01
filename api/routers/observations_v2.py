@@ -34,6 +34,7 @@ from ocadb.models.s3_presigned_url import S3PresignedUrl, S3PresignedUrlBatchLis
 from api.services.auth_service import AuthService
 from api.routers.api_auth import read_users_me
 from api.services.s3_api_service import S3Connection
+from api.services.download_request_service import create_download_request, owner_email, render_downloader, resolve_owner
 from api.schemas import DownloadScriptRequest, TabularExportRequest, RequestFilesRequest
 from pydantic import BaseModel
 
@@ -286,8 +287,8 @@ async def _observation_ids_with_requested_files() -> List[PydanticObjectId]:
     """Observations with a requested file — either directly, or transitively via a
     source_filenames chain (e.g. a science file whose calibration master/raw inputs are
     requested, even though those calibration files carry a different observation_id, or
-    none at all). Mirrors the source_filenames traversal in _collect_observation_entries/
-    bulk_approve_uploads, but walked in the opposite direction: outward from the
+    none at all). Mirrors the source_filenames traversal in _collect_observation_entries,
+    but walked in the opposite direction: outward from the
     requested files to whatever directly-linked file consumes them, however many levels
     deep, rather than outward from a chosen observation.
     """
@@ -598,21 +599,6 @@ async def bulk_tag_observations(
     if tags_to_remove:
         await Observation.find(In(Observation.id, ids)).update_many({"$pull": {"obs_tags": {"$in": tags_to_remove}}})
     return {"updated": len(ids), "tags_added": tags_to_add or [], "tags_removed": tags_to_remove or []}
-
-@router.post('/bulk-approve-uploads', response_description="Approve REQUESTED files for upload across multiple observations", status_code=200)
-async def bulk_approve_uploads(
-        obs_ids: Annotated[List[str], Body(..., embed=True)],
-        moderator: Annotated[str, Depends(AuthService.require_moderator)],
-):
-    """Moderator action: flips every REQUESTED file belonging to the given observations
-    to QUEUED — the signal `sroca` polls for (GET /api/v2/files/upload-queue) to actually
-    perform the S3 upload. Includes calibration files reachable via source_filenames
-    (e.g. flats/darks/zeros/masters), not just the observations' own direct files."""
-    ids = [PydanticObjectId(oid) for oid in obs_ids]
-    observations = await Observation.find(In(Observation.id, ids)).to_list()
-    entries = await _collect_observation_entries(observations, include_calibration=True)
-    approved_count = await FITSFile.approve_uploads(list(entries.keys()), moderator)
-    return {"approved_count": approved_count}
 
 @router.delete('/{id}/obs-tags', response_description="Remove a tag from an observation", status_code=200)
 async def remove_obs_tag(
@@ -1438,8 +1424,7 @@ async def _collect_observation_entries(
 ) -> Dict[str, Tuple[Optional[str], Optional[str]]]:
     """Collects filename -> (file_class, image_type) for every file directly linked to
     the given observations, optionally expanded transitively via source_filenames to
-    reach instrumental calibration files. Shared by the export endpoints below and by
-    bulk_approve_uploads, which all need the same "direct files + reachable calibration
+    reach instrumental calibration files. Shared by the export endpoints below, which all need the same "direct files + reachable calibration
     files" set — a calibration-role file can itself be directly linked too (e.g. a
     dedicated calibration-night observation), so there's no meaningful "direct vs
     calibration" split, only whether source_filenames is expanded at all.
@@ -1523,6 +1508,12 @@ async def _resolve_export_filenames(
     return observations, filenames
 
 
+# download-script answers with the script itself, so its request id travels in headers
+DOWNLOAD_REQUEST_ID_HEADER = "X-Download-Request-Id"
+DOWNLOAD_REQUEST_STATE_HEADER = "X-Download-Request-State"
+DOWNLOAD_REQUEST_NOTIFY_HEADER = "X-Download-Request-Notify-Email"
+
+
 @router.post("/download-script", response_description="Generate a POSIX shell download script for selected observations")
 async def generate_download_script(
         request: Annotated[DownloadScriptRequest, Body(...)],
@@ -1533,8 +1524,6 @@ async def generate_download_script(
     File classes are filtered server-side; the script embeds the authenticated user's username
     and handles password acquisition and token refresh at runtime.
     """
-    from ocafitsfiles import render_download_script
-
     user = await read_users_me(token)
 
     observations, filenames = await _resolve_export_filenames(
@@ -1543,9 +1532,19 @@ async def generate_download_script(
 
     await FITSFile.request_cloud_uploads(filenames, user.username)
 
-    data_block = "\n".join(filenames)
     script_username = request.username or user.username
-    script = render_download_script(data_block, username=script_username)
+    script = render_downloader(filenames, script_username)
+
+    # Files not yet in the cloud wait for a moderator; the owner is mailed once all are stored.
+    owner = await resolve_owner(user, request.username)
+    download_request = await create_download_request(
+        owner=owner,
+        created_by=user.username,
+        obs_ids=request.obs_ids,
+        include_calibration=request.include_calibration,
+        file_types=request.file_types,
+        filenames=filenames,
+    )
 
     # Logged (and awaited) before the script is handed back — the event must be
     # recorded before the user ever gets the download, not best-effort afterward.
@@ -1559,13 +1558,17 @@ async def generate_download_script(
         filenames=filenames,
         file_count=len(filenames),
         script_username=script_username,
+        request_id=download_request.request_id if download_request else None,
     ).insert()
 
-    return Response(
-        content=script,
-        media_type="text/x-shellscript",
-        headers={"Content-Disposition": "attachment; filename=download.sh"}
-    )
+    headers = {"Content-Disposition": "attachment; filename=download.sh"}
+    if download_request:
+        headers[DOWNLOAD_REQUEST_ID_HEADER] = download_request.request_id
+        headers[DOWNLOAD_REQUEST_STATE_HEADER] = download_request.state.value
+        email = await owner_email(owner)
+        if email:
+            headers[DOWNLOAD_REQUEST_NOTIFY_HEADER] = email
+    return Response(content=script, media_type="text/x-shellscript", headers=headers)
 
 
 @router.post("/export-filepaths", response_description="Export a plain-text list of filenames for selected observations")
@@ -1609,7 +1612,22 @@ async def request_files(
     )
 
     requested_count = await FITSFile.request_cloud_uploads(filenames, user.username)
-    return {"requested_count": requested_count, "file_count": len(filenames)}
+    download_request = await create_download_request(
+        owner=user.username,
+        created_by=user.username,
+        obs_ids=request.obs_ids,
+        include_calibration=request.include_calibration,
+        file_types=request.file_types,
+        filenames=filenames,
+    )
+    return {
+        "requested_count": requested_count,
+        "file_count": len(filenames),
+        # null when every file is already in the cloud — nothing to wait for
+        "request_id": download_request.request_id if download_request else None,
+        "request_state": download_request.state.value if download_request else None,
+        "notify_email": (await owner_email(user.username)) if download_request else None,
+    }
 
 
 # Columns replicate the main results table (see frontend app.component.html observations

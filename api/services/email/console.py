@@ -11,6 +11,7 @@ class ConsoleEmailSender(EmailSender):
     def __init__(self):
         self.outbox: list[EmailMessage] = []
 
-    async def send(self, message: EmailMessage) -> None:
+    async def send(self, message: EmailMessage) -> bool:
         self.outbox.append(message)
         log.warning("Email (console backend, not sent) to %s: %s\n%s", message.to, message.subject, message.text)
+        return True

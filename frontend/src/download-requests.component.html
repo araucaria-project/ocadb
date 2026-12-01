@@ -1,0 +1,248 @@
+<!-- Download requests list (moderators) -->
+<!-- z-40/45: below the observation (z-50) and file (z-60) modals, which open on top of it -->
+<div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm p-2 md:p-4" (click)="closed.emit()">
+  <div class="bg-space-900 border border-space-700 rounded-xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col" (click)="$event.stopPropagation()">
+
+    <!-- Header -->
+    <div class="flex items-center justify-between px-4 py-3 border-b border-space-800 shrink-0">
+      <div>
+        <div class="text-sm font-medium text-slate-200">Download requests</div>
+        <div class="text-[11px] text-slate-500 mt-0.5">Approve uploads to the cloud per request. Files already in the cloud need no approval.</div>
+      </div>
+      <button type="button" (click)="closed.emit()" class="text-slate-500 hover:text-white transition-colors" aria-label="Close">
+        <svg class="w-5 h-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clip-rule="evenodd"/></svg>
+      </button>
+    </div>
+
+    <!-- Tabs + bulk action -->
+    <div class="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-space-800 shrink-0">
+      <div class="flex flex-wrap gap-1">
+        @for (t of tabs; track t.key) {
+          <button type="button" (click)="setTab(t.key)"
+            class="px-2.5 py-1 rounded text-xs border transition-colors"
+            [class]="tab() === t.key
+              ? 'bg-accent-600 border-accent-500 text-white'
+              : 'bg-space-950 border-space-700 text-slate-400 hover:text-slate-200 hover:border-slate-500'">
+            {{ t.label }}
+            @if (counts(); as c) {
+              <span class="ml-1 opacity-60">{{ c[t.key] }}</span>
+            }
+          </button>
+        }
+      </div>
+      <div class="ml-auto flex items-center gap-2">
+        <button type="button" (click)="load()" [disabled]="loading()"
+          class="px-2 py-1 rounded text-xs border bg-space-950 border-space-700 text-slate-400 hover:text-slate-200 hover:border-slate-500 transition-colors disabled:opacity-40">
+          Refresh
+        </button>
+        @if (tab() === 'pending' || tab() === 'all') {
+          <button type="button" (click)="declineSelected()" [disabled]="selected().size === 0 || bulkDeclining() || bulkApproving()"
+            class="px-3 py-1 rounded text-xs font-medium border transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            [class]="confirmBulkDecline()
+              ? 'bg-red-700/60 border-red-500/70 text-red-100'
+              : 'bg-red-900/20 border-red-700/50 text-red-300 hover:bg-red-900/40'">
+            {{ bulkDeclining() ? 'Declining…' : confirmBulkDecline() ? 'Confirm decline (' + selected().size + ')' : 'Decline selected' + (selected().size ? ' (' + selected().size + ')' : '') }}
+          </button>
+          <button type="button" (click)="approveSelected()" [disabled]="selected().size === 0 || bulkApproving() || bulkDeclining()"
+            class="px-3 py-1 rounded text-xs font-medium border transition-colors bg-sky-700/40 border-sky-600/50 text-sky-200 hover:bg-sky-700/60 disabled:opacity-40 disabled:cursor-not-allowed">
+            {{ bulkApproving() ? 'Approving…' : 'Approve selected' + (selected().size ? ' (' + selected().size + ')' : '') }}
+          </button>
+        }
+      </div>
+    </div>
+
+    <!-- List -->
+    <div class="flex-1 overflow-auto">
+      @if (loading() && rows().length === 0) {
+        <div class="py-12 text-center text-[11px] text-slate-500">Loading requests…</div>
+      } @else if (rows().length === 0) {
+        <div class="py-12 text-center text-[11px] text-slate-600">No requests here</div>
+      } @else {
+        <table class="w-full text-xs">
+          <thead class="sticky top-0 bg-space-900 text-[10px] uppercase tracking-wider text-slate-500">
+            <tr>
+              <th class="px-3 py-2 w-8 text-left">
+                @if (selectableRows().length) {
+                  <input type="checkbox" [checked]="allSelected()" (change)="toggleAllSelected()" class="accent-sky-500 cursor-pointer" title="Select all pending">
+                }
+              </th>
+              <th class="px-3 py-2 text-left">Request</th>
+              <th class="px-3 py-2 text-left">Requester</th>
+              <th class="px-3 py-2 text-left">Contents</th>
+              <th class="px-3 py-2 text-left">Files</th>
+              <th class="px-3 py-2 text-left">State</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-space-800/60">
+            @for (r of rows(); track r.request_id) {
+              <tr class="hover:bg-space-800/40 cursor-pointer transition-colors" (click)="openDetail(r.request_id)">
+                <td class="px-3 py-2 align-top" (click)="$event.stopPropagation()">
+                  @if (r.state === 'pending') {
+                    <input type="checkbox" [checked]="selected().has(r.request_id)" (change)="toggleSelected(r.request_id)" class="accent-sky-500 cursor-pointer">
+                  }
+                </td>
+                <td class="px-3 py-2 align-top whitespace-nowrap">
+                  <div class="font-mono text-slate-200">{{ r.request_id }}</div>
+                  <div class="text-[10px] text-slate-500" [title]="date(r.created_at)">{{ age(r.created_at) }}</div>
+                  @if (r.legacy) {
+                    <div class="text-[10px] text-slate-500 italic">legacy, no mail</div>
+                  }
+                </td>
+                <td class="px-3 py-2 align-top">
+                  <div class="text-slate-300 break-all">{{ requester(r) }}</div>
+                  @if (r.created_by !== r.owner) {
+                    <div class="text-[10px] text-slate-500">made by {{ r.created_by }}</div>
+                  }
+                  @if (!r.owner_email && !r.legacy) {
+                    <div class="text-[10px] text-amber-500/80">no email, won't be notified</div>
+                  }
+                </td>
+                <td class="px-3 py-2 align-top text-slate-400 min-w-[12rem]">{{ contents(r) }}</td>
+                <td class="px-3 py-2 align-top min-w-[11rem]">
+                  <div class="flex h-1.5 w-full rounded-full overflow-hidden bg-space-800 mb-1">
+                    @for (s of segments(r); track s.label) {
+                      <div [class]="s.cls" [style.flex-grow]="s.n" [title]="s.n + ' ' + s.label"></div>
+                    }
+                  </div>
+                  <div class="text-[10px] text-slate-500 leading-snug">
+                    {{ r.counts.total }} files · {{ r.counts.in_cloud }} in cloud
+                    @if (r.counts.awaiting) {
+                      · <span class="text-amber-400">{{ r.counts.awaiting }} to upload{{ r.counts.awaiting_bytes ? ' (' + bytes(r.counts.awaiting_bytes) + ')' : '' }}</span>
+                    }
+                    @if (r.counts.in_flight) { · {{ r.counts.in_flight }} uploading }
+                    @if (r.counts.not_at_hub) { · {{ r.counts.not_at_hub }} not at CAMK yet }
+                    @if (r.counts.declined) { · {{ r.counts.declined }} declined }
+                  </div>
+                  @if (r.overlaps.length) {
+                    <div class="text-[10px] text-slate-500 mt-0.5" [title]="r.overlaps.join(', ')">overlaps {{ r.overlaps.length }} other request{{ r.overlaps.length === 1 ? '' : 's' }}</div>
+                  }
+                </td>
+                <td class="px-3 py-2 align-top whitespace-nowrap">
+                  <span class="px-1.5 py-0.5 rounded text-[10px] font-medium border" [class]="stateClass(r.state)">{{ stateLabel(r.state) }}</span>
+                  @if (r.approved_by && r.state !== 'pending') {
+                    <div class="text-[10px] text-slate-500 mt-1">by {{ r.approved_by }}</div>
+                  }
+                  @if (r.declined_by) {
+                    <div class="text-[10px] text-slate-500 mt-1">by {{ r.declined_by }}</div>
+                  }
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      }
+    </div>
+  </div>
+</div>
+
+<!-- Requested files of one request -->
+@if (detail() || detailLoading()) {
+  <div class="fixed inset-0 z-[45] flex items-center justify-center bg-black/50 p-2 md:p-4" (click)="closeDetail()">
+    <div class="bg-space-900 border border-space-700 rounded-xl shadow-2xl w-full max-w-4xl max-h-[88vh] flex flex-col" (click)="$event.stopPropagation()">
+      @if (detail(); as d) {
+        <!-- Header -->
+        <div class="flex items-start justify-between gap-3 px-4 py-3 border-b border-space-800 shrink-0">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-medium text-slate-200 font-mono">{{ d.request_id }}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-medium border" [class]="stateClass(d.state)">{{ stateLabel(d.state) }}</span>
+              @if (d.legacy) { <span class="text-[10px] text-slate-500 italic">legacy, no mail</span> }
+            </div>
+            <div class="text-[11px] text-slate-400 mt-1 break-all">
+              {{ requester(d) }}{{ d.owner_email ? ' · ' + d.owner_email : '' }} · {{ date(d.created_at) }}
+              @if (d.created_by !== d.owner) { · made by {{ d.created_by }} }
+            </div>
+            <div class="text-[11px] text-slate-500 mt-0.5">{{ contents(d) }}</div>
+          </div>
+          <button type="button" (click)="closeDetail()" class="text-slate-500 hover:text-white transition-colors shrink-0" aria-label="Close">
+            <svg class="w-5 h-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clip-rule="evenodd"/></svg>
+          </button>
+        </div>
+
+        <!-- Files -->
+        <div class="flex-1 overflow-auto">
+          <table class="w-full text-xs">
+            <thead class="sticky top-0 bg-space-900 text-[10px] uppercase tracking-wider text-slate-500">
+              <tr>
+                <th class="px-3 py-2 w-8 text-left">
+                  @if (approvableFiles().length) {
+                    <input type="checkbox" [checked]="checkedCount() === approvableFiles().length" (change)="toggleAllChecked()" class="accent-sky-500 cursor-pointer" title="Tick all awaiting files">
+                  }
+                </th>
+                <th class="px-3 py-2 text-left">File</th>
+                <th class="px-3 py-2 text-left">Observation</th>
+                <th class="px-3 py-2 text-left">Type</th>
+                <th class="px-3 py-2 text-right">Size</th>
+                <th class="px-3 py-2 text-left">State</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-space-800/60">
+              @for (f of d.files; track f.filename) {
+                <tr [class.opacity-60]="!f.approvable" [class.cursor-pointer]="f.approvable" (click)="toggleChecked(f)">
+                  <td class="px-3 py-1.5">
+                    @if (f.approvable) {
+                      <input type="checkbox" [checked]="checked().has(f.filename)" (click)="$event.stopPropagation()" (change)="toggleChecked(f)" class="accent-sky-500 cursor-pointer">
+                    }
+                  </td>
+                  <td class="px-3 py-1.5 font-mono text-slate-300 break-all">{{ f.filename }}</td>
+                  <td class="px-3 py-1.5 font-mono whitespace-nowrap">
+                    @if (f.obs_name) {
+                      <button type="button" (click)="$event.stopPropagation(); openObservation.emit(f.obs_name)" title="Open observation"
+                        class="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-space-950 border-space-700 text-slate-400 hover:text-sky-300 hover:border-sky-600/60 transition-colors">{{ f.obs_name }}</button>
+                    } @else {
+                      <span class="text-slate-600">—</span>
+                    }
+                  </td>
+                  <td class="px-3 py-1.5 text-slate-400 whitespace-nowrap">{{ fileType(f) }}</td>
+                  <td class="px-3 py-1.5 text-slate-400 text-right whitespace-nowrap">{{ bytes(f.filesize) || '—' }}</td>
+                  <td class="px-3 py-1.5 whitespace-nowrap">
+                    <span [class]="fileStatus(f).cls">{{ fileStatus(f).label }}</span>
+                    @if (f.held_by.length && f.approvable) {
+                      <div class="text-[10px] text-slate-500" [title]="f.held_by.join(', ')">also in {{ f.held_by.join(', ') }}</div>
+                    }
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Footer -->
+        <div class="flex flex-wrap items-center gap-2 px-4 py-3 border-t border-space-800 shrink-0">
+          @if (d.state === 'pending' && approvableFiles().length) {
+            <div class="text-[11px] text-slate-400">
+              {{ checkedCount() }} of {{ approvableFiles().length }} awaiting file{{ approvableFiles().length === 1 ? '' : 's' }} ticked{{ checkedBytes() ? ' (' + bytes(checkedBytes()) + ')' : '' }}.
+              @if (uncheckedCount() && checkedCount()) {
+                <span class="text-amber-400">{{ uncheckedCount() }} unticked will be declined.</span>
+              }
+              @if (confirmDecline()) {
+                <span class="text-red-300">Nothing ticked: this declines the whole request. Click again to confirm.</span>
+              }
+            </div>
+            <button type="button" (click)="approveDetail()" [disabled]="approving()"
+              class="ml-auto px-4 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-40"
+              [class]="checkedCount() === 0
+                ? 'bg-red-700/40 border-red-600/50 text-red-200 hover:bg-red-700/60'
+                : 'bg-sky-700/40 border-sky-600/50 text-sky-200 hover:bg-sky-700/60'">
+              {{ approving() ? 'Working…' : checkedCount() === 0 ? (confirmDecline() ? 'Confirm decline' : 'Decline request') : uncheckedCount() ? 'Approve ticked' : 'Approve' }}
+            </button>
+          } @else if (d.state === 'pending') {
+            <div class="text-[11px] text-slate-400">Nothing left to approve here: files are in the cloud, on their way or not at CAMK yet.</div>
+            <button type="button" (click)="approveDetail()" [disabled]="approving()"
+              class="ml-auto px-4 py-1.5 rounded text-xs font-medium border bg-sky-700/40 border-sky-600/50 text-sky-200 hover:bg-sky-700/60 transition-colors disabled:opacity-40">
+              Mark approved
+            </button>
+          } @else {
+            <div class="text-[11px] text-slate-500">
+              @if (d.approved_by) { Approved by {{ d.approved_by }} · {{ date(d.approved_at) }} }
+              @if (d.declined_by) { Declined by {{ d.declined_by }} · {{ date(d.declined_at) }} }
+              @if (d.counts.declined && d.state !== 'declined') { · {{ d.counts.declined }} file(s) declined }
+            </div>
+          }
+        </div>
+      } @else {
+        <div class="py-12 text-center text-[11px] text-slate-500">Loading request…</div>
+      }
+    </div>
+  </div>
+}

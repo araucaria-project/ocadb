@@ -6,7 +6,9 @@ import { OcadbService, Observation, SearchFilters, SearchObject, SearchTag, Fits
 import { FlatpickrDirective } from './flatpickr.directive';
 import { InfoIconComponent } from './info-icon.component';
 import { LoginComponent } from './login.component';
+import { DownloadRequestsComponent } from './download-requests.component';
 import { LoginLink, consumeLoginLink } from './login-link';
+import { consumeRequestLink } from './request-link';
 import { lastIdentifier, rememberLoginMethod } from './login-methods';
 import { buildSearchParams, parseSearchParams, UrlSearchState, UrlViewState } from './url-state';
 import cytoscape from 'cytoscape';
@@ -26,7 +28,7 @@ const LINEAGE_NODE_COLORS: Record<string, { bg: string; border: string; text: st
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, FormsModule, FlatpickrDirective, InfoIconComponent, LoginComponent],
+  imports: [CommonModule, FormsModule, FlatpickrDirective, InfoIconComponent, LoginComponent, DownloadRequestsComponent],
   templateUrl: './app.component.html'
 })
 export class AppComponent implements OnInit {
@@ -235,6 +237,17 @@ export class AppComponent implements OnInit {
       wasAuthenticated = authenticated;
     });
 
+    // Moderators: keep the Download requests badge current.
+    effect((onCleanup) => {
+      if (!this.ocadbService.isAuthenticated() || !this.ocadbService.isModerator()) {
+        untracked(() => this.ocadbService.pendingDownloadRequests.set(0));
+        return;
+      }
+      untracked(() => this.ocadbService.refreshDownloadRequestCounts());
+      const intervalId = setInterval(() => this.ocadbService.refreshDownloadRequestCounts(), 60000);
+      onCleanup(() => clearInterval(intervalId));
+    });
+
     effect((onCleanup) => {
       const obs = this.selectedObservation();
       if (!obs?._id) return;
@@ -418,6 +431,7 @@ export class AppComponent implements OnInit {
 
   ngOnInit() {
     if (this.ocadbService.isAuthenticated()) {
+      this.handleRequestLink();
       this.restoreStateFromUrl();
     }
     window.addEventListener('popstate', () => {
@@ -560,6 +574,7 @@ export class AppComponent implements OnInit {
 
   private onLoggedIn() {
     this.pendingLoginLink.set(null);
+    this.handleRequestLink();
     // Not search(): a shared/reloaded URL's filters, oca-jd toggle, and open
     // observation/file are still sitting in the address bar at this point (ngOnInit
     // skipped restoring them since the user wasn't authenticated yet) — restore from
@@ -1494,9 +1509,6 @@ export class AppComponent implements OnInit {
     if (f.jd_from || f.jd_to) {
       chips.push({ key: 'jd', label: `JD: ${f.jd_from ?? '…'} → ${f.jd_to ?? '…'}`, remove: () => this.removeSearchChip('jd') });
     }
-    if (f.has_requested_files) {
-      chips.push({ key: 'has_requested_files', label: 'Requested files only', remove: () => this.removeSearchChip('has_requested_files') });
-    }
     if (this.coneSearchExpanded() && this.coneCoordinates().trim()) {
       chips.push({ key: 'cone_search', label: `Cone: ${this.coneCoordinates().trim()} (${this.coneRadius()}″)`, remove: () => this.removeSearchChip('cone_search') });
     }
@@ -1937,17 +1949,21 @@ export class AppComponent implements OnInit {
     this.tabularExportLoading.set(false);
   }
 
-  approveUploadsLoading = signal(false);
+  /** A "files ready" mail link (?request=R-…&get=downloader): fetch that request's
+   * downloader once logged in. Runs before the URL state is restored, so the link's
+   * parameters are gone from the address bar by then. */
+  private handleRequestLink() {
+    const link = consumeRequestLink();
+    if (link) this.ocadbService.downloadRequestScript(link.requestId);
+  }
 
-  async approveSelectedUploads() {
-    const ids = [...this.selectedObsIds()];
-    if (!ids.length) return;
-    this.approveUploadsLoading.set(true);
-    const approvedCount = await this.ocadbService.bulkApproveUploads(ids);
-    this.approveUploadsLoading.set(false);
-    if (approvedCount !== null) {
-      this.ocadbService.lastRequestInfo.set(`Approved ${approvedCount} file(s) for upload.`);
-    }
+  /** Moderators' Download requests view (top-bar button). */
+  showDownloadRequests = signal(false);
+
+  /** Opens an observation over the Download requests view; closing it returns there. */
+  async openObservationFromRequest(obsName: string) {
+    await this.openObservationByName(obsName);
+    this.syncModalUrl();
   }
 
   private scrollDropdownItem(key: string, index: number) {

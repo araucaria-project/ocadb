@@ -18,6 +18,7 @@ class DownloadScriptEvent(Document):
     filenames: List[str]
     file_count: int
     script_username: Optional[str] = None
+    request_id: Optional[str] = None  # DownloadRequest created alongside, if any files needed uploading
 
     class Settings:
         name = "download_script_events"

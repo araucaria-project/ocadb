@@ -17,7 +17,7 @@ class SmtpEmailSender(EmailSender):
         self.start_tls = start_tls
         self.sender = sender
 
-    async def send(self, message: EmailMessage) -> None:
+    async def send(self, message: EmailMessage) -> bool:
         mime = MimeMessage()
         mime["From"] = self.sender
         mime["To"] = message.to
@@ -37,3 +37,5 @@ class SmtpEmailSender(EmailSender):
             )
         except (aiosmtplib.SMTPException, OSError):
             log.exception("Sending email to %s failed", message.to)
+            return False
+        return True
